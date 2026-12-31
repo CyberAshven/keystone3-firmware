@@ -717,6 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn test_from_str_for_refuses_malformed_bitcoin_cash_addresses() {
+        for text in [
+            // a padding bit is set
+            "p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusa65h75g87",
+            // the prefix has no place in a request, for old and new types
+            "bitcoincash:qq6wnnkrz7ykaqvxrx4hmjvayvzjzml54uyk76arx4",
+            "bitcoincash:p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusufhw4dt5l",
+            // reserved bit
+            "sq6wnnkrz7ykaqvxrx4hmjvayvzjzml54u45tuk6gq",
+        ] {
+            assert!(Address::from_str_for(text, &Network::BitcoinCash).is_err());
+        }
+    }
+
+    #[test]
     fn test_from_str_for_reads_new_types_for_bitcoin_cash_only() {
         let new_types = [
             P2SH32,
@@ -736,13 +751,12 @@ mod tests {
                 assert!(Address::from_str_for(text, &network).is_err(), "{text}");
             }
         }
-        // All that was read before is read the same way for every network.
+        // The other address types are read the same way for every network.
         for text in [
             "qq6wnnkrz7ykaqvxrx4hmjvayvzjzml54uyk76arx4",
             "pq6wnnkrz7ykaqvxrx4hmjvayvzjzml54unnr46qag",
             "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
             "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
             "M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM",
             "XoJA8qE3N2Y3jMLEtZ3vcN42qseZ8LvFf5",
         ] {

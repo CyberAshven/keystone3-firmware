@@ -283,7 +283,7 @@ impl CashAddrCodec {
     /// Reads a P2PKH or 20-byte P2SH address, the types that a request of any
     /// coin may carry.
     pub fn decode(addr_str: &str) -> Result<Address> {
-        let (version, hash) = Self::decode_version_and_hash(addr_str)?;
+        let (version, hash) = Self::version_and_hash(&Self::decode_data(addr_str)?)?;
         match version {
             version_byte_flags::P2PKH | version_byte_flags::P2SH => {
                 Self::address_from(version, &hash)
@@ -295,7 +295,11 @@ impl CashAddrCodec {
     /// Reads every address type of Bitcoin Cash: also P2SH32 and the
     /// token-aware forms, which pay to the same scripts as the plain ones.
     pub fn decode_bch(addr_str: &str) -> Result<Address> {
-        let (version, hash) = Self::decode_version_and_hash(addr_str)?;
+        let data = Self::decode_data(addr_str)?;
+        if !Self::has_zero_padding(&data) {
+            return Err(BitcoinError::AddressError("invalid padding".to_string()));
+        }
+        let (version, hash) = Self::version_and_hash(&data)?;
         Self::address_from(version, &hash)
     }
 
@@ -328,7 +332,17 @@ impl CashAddrCodec {
         })
     }
 
-    fn decode_version_and_hash(addr_str: &str) -> Result<(u8, Vec<u8>)> {
+    // Fewer than 5 bits are left over after the last whole byte, and all are 0.
+    fn has_zero_padding(data: &[u8]) -> bool {
+        let unused_bits = data.len() * 5 % 8;
+        unused_bits < 5
+            && data
+                .last()
+                .is_none_or(|last| last.trailing_zeros() as usize >= unused_bits)
+    }
+
+    // The 5-bit groups of an address with a right checksum, without the checksum.
+    fn decode_data(addr_str: &str) -> Result<Vec<u8>> {
         // Do some sanity checks on the string
         let prefix = DASH_PREFIX;
         let mut payload_chars = addr_str.chars();
@@ -356,7 +370,7 @@ impl CashAddrCodec {
                 }
             })
             .collect();
-        let payload_5_bits = payload_5_bits?;
+        let mut payload_5_bits = payload_5_bits?;
 
         // Verify the checksum
         let checksum = polymod(&[&expand_prefix(prefix), &payload_5_bits[..]].concat());
@@ -364,12 +378,17 @@ impl CashAddrCodec {
             return Err(BitcoinError::AddressError("invalid checksum".to_string()));
         }
 
-        // Convert from 5 bit array to byte array
         let data_len = payload_5_bits
             .len()
             .checked_sub(8)
             .ok_or_else(|| BitcoinError::AddressError("invalid length".to_string()))?;
-        let payload = convert_bits(&payload_5_bits[..data_len], 5, 8, false);
+        payload_5_bits.truncate(data_len);
+        Ok(payload_5_bits)
+    }
+
+    fn version_and_hash(data: &[u8]) -> Result<(u8, Vec<u8>)> {
+        // Convert from 5 bit array to byte array
+        let payload = convert_bits(data, 5, 8, false);
         let (version, hash) = payload
             .split_first()
             .ok_or_else(|| BitcoinError::AddressError("invalid length".to_string()))?;
@@ -513,8 +532,8 @@ mod tests {
         "pg6wnnkrz7ykaqvxrx4hmjvayvzjzml54uqqqqqqqqqqqqq2r3xrggm",       // 0x0a, 28 bytes
         "pndf6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusuqqqqqqqqqqqqq7pycr6zw", // 0x0c, 40 bytes
         "sq6wnnkrz7ykaqvxrx4hmjvayvzjzml54u45tuk6gq", // 0x80, reserved bit
-        "3q6wnnkrz7ykaqvxrx4hmjvayvzjzml54uz3kn3ena", // 0x88
-        "30df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusu5zca6rr4", // 0x8b
+        "3Q6WNNKRZ7YKAQVXRX4HMJVAYVZJZML54UZ3KN3ENA", // 0x88, a first digit asks for capitals
+        "30DF6Q3Q2JVD4YE97FZ234ENM3004ZRJVLDVJFFDJJTWGK37PMUSU5ZCA6RR4", // 0x8b, the same
         "jq6wnnkrz7ykaqvxrx4hmjvayvzjzml54uj7czcuhn", // 0x90
         "n0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusux3yurz67", // 0x9b
         "qq6wnnkrz7ykaqvxrx4hmjvayvzjzml5wza39epa",   // 0x00 with 19 bytes
@@ -561,8 +580,32 @@ mod tests {
     #[test]
     fn test_decode_refuses_unknown_versions_and_lengths() {
         for text in REFUSED {
+            assert!(CashAddrCodec::decode_data(text).is_ok(), "{text}");
             assert!(CashAddrCodec::decode(text).is_err(), "{text}");
             assert!(CashAddrCodec::decode_bch(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_decode_bch_refuses_wrong_padding() {
+        for text in [
+            // The hashes of BCH_ONLY and right checksums, but a padding bit is set.
+            "p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusa65h75g87",
+            "zq6wnnkrz7ykaqvxrx4hmjvayvzjzml54asl502x28",
+            "zq6wnnkrz7ykaqvxrx4hmjvayvzjzml547v6kjgrky",
+            "rq6wnnkrz7ykaqvxrx4hmjvayvzjzml54a86fqd936",
+            "rq6wnnkrz7ykaqvxrx4hmjvayvzjzml547mlta0qde",
+            "r0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusag8tldf74",
+            // One character of zeros too many.
+            "p0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusuq34mv90cg",
+            "zq6wnnkrz7ykaqvxrx4hmjvayvzjzml54uqqgxw8umz",
+            "rq6wnnkrz7ykaqvxrx4hmjvayvzjzml54uqy9n97h84",
+            "r0df6q3q2jvd4ye97fz234enm3004zrjvldvjffdjjtwgk37pmusuqwkxhcfl6",
+        ] {
+            // Refused for the padding: the checksum is right.
+            assert!(CashAddrCodec::decode_data(text).is_ok(), "{text}");
+            assert!(CashAddrCodec::decode_bch(text).is_err(), "{text}");
+            assert!(CashAddrCodec::decode(text).is_err(), "{text}");
         }
     }
 

@@ -528,8 +528,13 @@ mod tests {
             );
             crate::check_raw_tx(payload.clone(), prepare_parse_context(BCH_PUBKEY)).unwrap();
             // The screen shows the address as the wallet app sent it.
-            let parsed = crate::parse_raw_tx(payload, prepare_parse_context(BCH_PUBKEY)).unwrap();
+            let parsed =
+                crate::parse_raw_tx(payload.clone(), prepare_parse_context(BCH_PUBKEY)).unwrap();
             assert_eq!(parsed.detail.to[0].address, address);
+            // The signed transaction pays to exactly this script.
+            let (signed, _) =
+                crate::sign_raw_tx(payload, prepare_parse_context(BCH_PUBKEY), &[1; 64]).unwrap();
+            assert!(signed.contains(&alloc::format!("{:02x}{script}", script.len() / 2)));
         }
     }
 

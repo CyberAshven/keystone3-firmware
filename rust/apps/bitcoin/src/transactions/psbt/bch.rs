@@ -621,6 +621,13 @@ mod tests {
                 &key.inner,
             )
             .unwrap();
+
+        // Key data of this wallet does not turn a P2SH32 output into its change.
+        assert!(!psbt.outputs[1].bip32_derivation.is_empty());
+        psbt.unsigned_tx.output[1].script_pubkey = ScriptBuf::from_hex(P2SH32_SCRIPT).unwrap();
+        let display =
+            crate::parse_psbt_extend(psbt.serialize(), account_context(), Some(145)).unwrap();
+        assert!(!display.detail.to[1].is_mine);
     }
 
     #[test]
