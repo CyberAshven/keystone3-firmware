@@ -1,4 +1,4 @@
-use super::cashtokens::{check_balance, split};
+use super::cashtokens::{check_balance, check_length, split};
 use crate::addresses::address::p2sh32_hash;
 use crate::errors::{BitcoinError, Result};
 use alloc::{string::ToString, vec::Vec};
@@ -41,9 +41,20 @@ pub(super) fn invalid(message: &str) -> BitcoinError {
     BitcoinError::InvalidPsbt(message.to_string())
 }
 
-/// rust-bitcoin knows no signature type with FORKID. Inside it, every signature
-/// is marked SIGHASH_ALL. Outside, it has the type that its input asks for.
-fn rewrite_signatures(bytes: &mut [u8], outside: bool) -> Result<()> {
+/// rust-bitcoin knows no signature type with FORKID, so in its hands every
+/// signature is marked SIGHASH_ALL (1). In the PSBT that comes and goes, it has
+/// the type that its input asks for.
+fn hide_signature_types(bytes: &mut [u8]) -> Result<()> {
+    rewrite_signature_types(bytes, |hash_type| (hash_type, 1))
+}
+
+fn restore_signature_types(bytes: &mut [u8]) -> Result<()> {
+    rewrite_signature_types(bytes, |hash_type| (1, hash_type))
+}
+
+/// `change` gets the type of an input and says what the signatures of this input
+/// must have now and what they get.
+fn rewrite_signature_types(bytes: &mut [u8], change: fn(u8) -> (u8, u8)) -> Result<()> {
     if !bytes.starts_with(b"psbt\xff") {
         return Err(invalid("invalid PSBT magic"));
     }
@@ -55,11 +66,7 @@ fn rewrite_signatures(bytes: &mut [u8], outside: bool) -> Result<()> {
     while pos < bytes.len() {
         let key = field(bytes, &mut pos)?;
         if key.is_empty() {
-            let (from, to) = if outside {
-                (1, hash_type)
-            } else {
-                (hash_type, 1)
-            };
+            let (from, to) = change(hash_type);
             for position in type_bytes.drain(..) {
                 if core::mem::replace(&mut bytes[position], to) != from {
                     return Err(invalid("BCH signature type does not match its input"));
@@ -103,7 +110,7 @@ fn field(bytes: &[u8], pos: &mut usize) -> Result<core::ops::Range<usize>> {
 
 pub(crate) fn deserialize(bytes: &[u8]) -> Result<Psbt> {
     let mut normalized = bytes.to_vec();
-    rewrite_signatures(&mut normalized, false)?;
+    hide_signature_types(&mut normalized)?;
     let psbt = Psbt::deserialize(&normalized).map_err(|e| invalid(&e.to_string()))?;
     if psbt.inputs.is_empty() {
         return Err(BitcoinError::NoInputs);
@@ -111,6 +118,7 @@ pub(crate) fn deserialize(bytes: &[u8]) -> Result<Psbt> {
     validate_outputs(&psbt)?;
     let utxos = prevouts(&psbt)?;
     check_balance(&psbt.unsigned_tx, &utxos)?;
+    check_length(&psbt.unsigned_tx, &utxos)?;
     for (input, output) in psbt.inputs.iter().zip(utxos) {
         let (_, script) = split(&output.script_pubkey)?;
         for key in input.bip32_derivation.keys() {
@@ -290,7 +298,7 @@ pub(crate) fn sign(bytes: &[u8], seed: &[u8], fingerprint: Fingerprint) -> Resul
         return Err(BitcoinError::NoMyInputs);
     }
     let mut result = psbt.serialize();
-    rewrite_signatures(&mut result, true)?;
+    restore_signature_types(&mut result)?;
     Ok(result)
 }
 
@@ -524,7 +532,7 @@ mod tests {
             .unwrap()
             .0 = Fingerprint::default();
         let mut external = parsed.serialize();
-        rewrite_signatures(&mut external, true).unwrap();
+        restore_signature_types(&mut external).unwrap();
         let resigned = crate::sign_psbt_extend(external, &seed(), fp(), Some(145)).unwrap();
         assert_eq!(
             deserialize(&resigned).unwrap().inputs[1].partial_sigs,
@@ -538,7 +546,7 @@ mod tests {
         psbt.inputs[0].sighash_type = None;
         let result = deserialize(&sign_psbt(&psbt).unwrap()).unwrap();
         assert_eq!(result.inputs[0].sighash_type.unwrap().to_u32(), 0x41);
-        for value in [0, 1, 2, 3, 0x42, 0x43, 0xc1] {
+        for value in [0, 1, 2, 3, 0x21, 0x42, 0x43, 0xc1, 0xe1, 0x141, 0x161] {
             psbt.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(value));
             assert!(sign_psbt(&psbt).is_err(), "{value}");
         }
@@ -599,7 +607,7 @@ mod tests {
         let mut changed = parsed;
         changed.unsigned_tx.output[0].value = bitcoin::Amount::from_sat(1);
         let mut changed_bytes = changed.serialize();
-        rewrite_signatures(&mut changed_bytes, true).unwrap();
+        restore_signature_types(&mut changed_bytes).unwrap();
         assert!(crate::sign_psbt_extend(changed_bytes, &seed(), fp(), Some(145)).is_err());
     }
 
@@ -688,7 +696,7 @@ mod tests {
             format!("a820{hash}87"),              // OP_SHA256
             format!("a920{hash}87"),              // OP_HASH160 with 32 bytes
             format!("aa4c20{hash}87"),            // OP_PUSHDATA1
-            format!("ef{hash}10{P2SH32_SCRIPT}"), // CashTokens prefix before it
+            format!("ef{hash}10{P2SH32_SCRIPT}"), // token without its amount
             format!("0020{hash}"),                // witness program
             "6a".to_string(),                     // OP_RETURN
             "".to_string(),
@@ -893,6 +901,27 @@ mod tests {
     }
 
     #[test]
+    fn bch_refuses_tokens_that_do_not_fit_on_the_page() {
+        let mut psbt = token_fixture("1064", "1032", "1032");
+        // Pays for the outputs that are added below.
+        psbt.unsigned_tx.output[0].value -= bitcoin::Amount::from_sat(100_000);
+        let add_output = |psbt: &mut Psbt| {
+            psbt.unsigned_tx.output.push(TxOut {
+                value: bitcoin::Amount::from_sat(1000),
+                script_pubkey: fixture().unsigned_tx.output[0].script_pubkey.clone(),
+            });
+            psbt.outputs.push(Default::default());
+        };
+        while psbt.outputs.len() < 43 {
+            add_output(&mut psbt);
+        }
+        assert_eq!(show(&psbt).detail.to.len(), 43);
+        assert!(sign_psbt(&psbt).is_ok());
+        add_output(&mut psbt);
+        assert_refused(&psbt, "too many CashTokens");
+    }
+
+    #[test]
     fn bch_overview_keeps_equal_rows_with_tokens() {
         let pay_twice = |psbt: &mut Psbt| {
             let script = psbt.unsigned_tx.output[0].script_pubkey.clone();
@@ -975,7 +1004,7 @@ mod tests {
             changed.inputs[index].sighash_type =
                 Some(bitcoin::psbt::PsbtSighashType::from_u32(other));
             let mut changed = changed.serialize();
-            rewrite_signatures(&mut changed, true).unwrap();
+            restore_signature_types(&mut changed).unwrap();
             let error = crate::sign_psbt_extend(changed, &seed(), fp(), Some(145)).unwrap_err();
             assert!(error.to_string().contains("invalid existing BCH signature"));
         }

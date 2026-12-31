@@ -24,6 +24,16 @@ const HAS_AMOUNT: u8 = 0x10;
 const MAX_COMMITMENT: u64 = 128;
 const MAX_AMOUNT: u64 = i64::MAX as u64;
 
+/// Pixels that a page has for all inputs or for all outputs.
+const PAGE: usize = 7700;
+/// Pixels of an input and of an output without its token, with every line that
+/// they can have.
+const INPUT: usize = 300;
+const OUTPUT: usize = 170;
+const LINE: usize = 30;
+/// Hex digits that fit in a line at least.
+const DIGITS: usize = 25;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capability {
     Immutable,
@@ -64,6 +74,20 @@ impl fmt::Display for Token<'_> {
             }
         }
         write!(f, "Token ID: {}", self.category)
+    }
+}
+
+impl Token<'_> {
+    /// Lines on the screen at most. A long word starts in a line of its own.
+    fn lines(&self) -> usize {
+        let hex = |bytes: usize| 1 + (2 * bytes).div_ceil(DIGITS);
+        let amount = if self.amount > 0 { 2 } else { 0 };
+        let nft = match &self.nft {
+            None => 0,
+            Some(nft) if nft.commitment.is_empty() => 1,
+            Some(nft) => 1 + hex(nft.commitment.len()),
+        };
+        amount + nft + hex(Txid::LEN)
     }
 }
 
@@ -167,6 +191,31 @@ pub(super) fn check_balance(tx: &Transaction, utxos: &[&TxOut]) -> Result<()> {
     Ok(())
 }
 
+/// Tokens make the rows on the page long, and the user has to see all of them.
+/// So a transaction with tokens is refused when it needs more than one page has.
+pub(super) fn check_length(tx: &Transaction, utxos: &[&TxOut]) -> Result<()> {
+    let spent = lines(utxos.iter().copied())?;
+    let created = lines(&tx.output)?;
+    let inputs = utxos.len() * INPUT + spent * LINE;
+    let outputs = tx.output.len() * OUTPUT + created * LINE;
+    if spent + created > 0 && inputs.max(outputs) > PAGE {
+        return Err(invalid(
+            "too many CashTokens inputs or outputs to show, use smaller transactions",
+        ));
+    }
+    Ok(())
+}
+
+fn lines<'a>(outputs: impl IntoIterator<Item = &'a TxOut>) -> Result<usize> {
+    let mut lines = 0;
+    for output in outputs {
+        if let (Some(token), _) = split(&output.script_pubkey)? {
+            lines += token.lines();
+        }
+    }
+    Ok(lines)
+}
+
 fn total(tokens: &[Token]) -> Result<u64> {
     tokens
         .iter()
@@ -176,8 +225,8 @@ fn total(tokens: &[Token]) -> Result<u64> {
 }
 
 /// Every NFT has to come out again: an immutable one unchanged, a mutable one
-/// with any commitment, a minting one still minting. Only a minting one can
-/// create more.
+/// with any commitment and mutable or immutable, a minting one still minting.
+/// Only a minting one can create more.
 fn check_nfts(spent: &[Token], created: &[Token]) -> Result<()> {
     let count = |tokens: &[Token], capability| {
         nfts(tokens)
@@ -280,7 +329,8 @@ mod tests {
         }
     }
 
-    /// What follows the category in the invalid prefixes of the specification.
+    /// What follows the category in the invalid prefixes of the specification,
+    /// and at the end a commitment without an NFT that is complete otherwise.
     #[rustfmt::skip]
     const BROKEN: &[&str] = &[
         "00", "80", "a0", "9001", "23", "24", "25", "26", "27", "28", "29", "2a", "2b", "2c",
@@ -290,6 +340,7 @@ mod tests {
         "7001ccfe000000", "7001ccff00000000000000", "30", "1000", "3000", "10fd0100",
         "10fe01000000", "10ff0100000000000000", "30fd0100", "30fe01000000",
         "30ff0100000000000000", "10ff0000000000000080", "30ff0000000000000080",
+        "5001cc01",
     ];
 
     #[test]
@@ -418,6 +469,46 @@ mod tests {
         assert_eq!(balance(&both, elsewhere, &both), Ok(()));
         assert!(balance(&both, elsewhere, &swapped).is_err());
         assert!(balance(&[("bb", "20")], elsewhere, &[("cc", "20")]).is_err());
+    }
+
+    #[test]
+    fn everything_must_fit_on_the_page() {
+        let length = |spent: &[&str], created: &[&str]| {
+            let output = |rest: &&str| TxOut {
+                value: Amount::from_sat(1000),
+                script_pubkey: match *rest {
+                    "" => ScriptBuf::from_hex(SCRIPT).unwrap(),
+                    rest => field("bb", rest),
+                },
+            };
+            let utxos: Vec<TxOut> = spent.iter().map(output).collect();
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: Vec::new(),
+                output: created.iter().map(output).collect(),
+            };
+            check_length(&tx, &utxos.iter().collect::<Vec<_>>())
+        };
+        let long = format!("6080{}", "cc".repeat(128));
+        for (row, inputs, outputs) in [("1001", 16, 22), ("20", 17, 24), (&*long, 9, 11)] {
+            assert_eq!(length(&vec![row; inputs], &vec![row; outputs]), Ok(()));
+            for result in [
+                length(&vec![row; inputs + 1], &[]),
+                length(&[], &vec![row; outputs + 1]),
+            ] {
+                assert!(message(result).contains("too many CashTokens"));
+            }
+        }
+        // Rows without a token count, too, but only next to one with a token.
+        let mut rows = vec![""; 44];
+        rows[0] = "1001";
+        assert_eq!(length(&[], &rows), Ok(()));
+        rows.push("");
+        assert!(length(&[], &rows).is_err());
+        assert_eq!(length(&["1001"], &[""; 45]), Ok(()));
+        assert!(length(&["1001"], &[""; 46]).is_err());
+        assert_eq!(length(&[""; 200], &[""; 200]), Ok(()));
     }
 
     #[test]

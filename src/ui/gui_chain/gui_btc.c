@@ -1159,8 +1159,9 @@ static lv_obj_t *CreateTokenView(lv_obj_t *parent, const char *token, lv_obj_t *
     if (token == NULL) {
         return lastView;
     }
+    // The height of the lines is limited in cashtokens.rs, which counts on this width.
     lv_obj_t *label = lv_label_create(parent);
-    lv_obj_set_width(label, 332);
+    lv_obj_set_width(label, 320);
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
     lv_label_set_text(label, token);
     SetContentLableStyle(label);
